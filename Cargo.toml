@@ -31,6 +31,7 @@ tempfile = "3.27.0"
 serial_test = "4.0.1"
 chrono = "0.4.45"
 shell-words = "1.1.1"
+criterion = "0.8.2"
 
 [[test]]
 name = "cli"
@@ -46,3 +47,7 @@ harness = false
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
+
+[[bench]]
+name = "tail_calls"
+harness = false

@@ -184,6 +184,37 @@ A `return` leaves the call of the nearest enclosing function ([ADR 023](adrs/023
 
 A `return` outside a function call raises a `ReturnOutsideFunction` error. The parser rejects a `return` outside a `def` in source code, so only a host that passes a `return` statement to `eval_statement` can cause it.
 
+## Tail calls
+
+The reference runtime evaluates a [tail call](spec.md#tail-calls) to a function declared in flt without keeping the caller ([ADR 031](adrs/031-tail-calls-in-the-reference-runtime.md)). Thus a loop written as tail recursion runs in constant space:
+
+```flt
+def fib(n: Integer, a: Integer = 0, b: Integer = 1) -> Integer
+  if n == 0 { a } else { fib(n - 1, a: b, b: a + b) }
+end
+
+fib(100_000)         # a large Integer, with no stack overflow
+```
+
+A call is in tail position in these places, in the body of a `def`:
+
+- the last statement of the body;
+- each arm of an `if` in tail position, but not its condition;
+- the last statement of a block in tail position;
+- the expression in a parenthesized expression in tail position;
+- `expr` in `return expr`, if the `return` is the last statement of the body, or of a block in tail position;
+- the call to `f` in a pipe `x |> f(…)` in tail position, but not `x`.
+
+For a tail call, the runtime evaluates the arguments and looks up the function in the scope of the caller. Then it closes the scope of the caller and of each block around the call, and calls the function in place of the caller. This applies to a function that calls itself and to functions that call each other.
+
+Tail calls do not change values, errors or warnings:
+
+- The runtime evaluates the arguments in the usual order.
+- A tail call from a `const` function to a function that is not `const` raises a `NonConstFunctionCall` error, as any call does.
+- Each call in a chain checks its result against its return type, from the last call to the first. A `ReturnTypeMismatch` error names the same function as a call that is not a tail call. A `-> Number` result changes an `Integer` to a `Number`.
+
+A tail call to a native function is a usual call. A call that is not in tail position uses the Rust stack, so deep recursion that is not tail recursion, such as `n * fact(n - 1)`, can overflow the stack and stop the process. A `return expr` that is not the last statement is not in tail position.
+
 ## Warnings
 
 The reference runtime warns about code that is legal but probably a mistake ([ADR 024](adrs/024-unreachable-code-warning.md)). A warning does not stop a statement, and does not change its value. See [`errors.md`](errors.md#warnings) for the message of each warning.
