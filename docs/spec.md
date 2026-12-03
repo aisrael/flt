@@ -411,6 +411,22 @@ A call raises one of these errors:
 - a [`KeywordTypeMismatch`](errors.md#keywordtypemismatch) error for a keyword value of the wrong type;
 - a [`ReturnTypeMismatch`](errors.md#returntypemismatch) error when the result is not of the return type.
 
+#### Tail calls
+
+A call is in **tail position** if its value becomes the value of the enclosing function call without more work. For example, the last statement of a body, or an arm of an `if` that is the last statement. A call in tail position is a **tail call**.
+
+```flt
+def count(n: Integer, acc: Integer = 0) -> Integer
+  if n == 0 { acc } else { count(n - 1, acc: acc + 1) }   # tail call
+end
+
+def fact(n: Integer) -> Integer
+  if n == 0 { 1 } else { n * fact(n - 1) }                 # not a tail call
+end
+```
+
+A runtime can evaluate a tail call without keeping the caller, so that tail recursion runs in constant space. If it does, the tail call must give the same value, errors and warnings as a usual call.
+
 ### Type-checked calls
 
 The runtime checks each argument against the type of its parameter. A value is of a type in these cases:

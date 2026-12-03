@@ -768,7 +768,27 @@ impl SimpleRuntime {
 
     /// Calls the function bound to `name` with already-evaluated arguments. `name` resolves
     /// like an identifier.
-    fn call_function(&mut self, name: &str, args: &[Value], keywords: Map) -> Result<Value, Error> {
+    fn call_function(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        keywords: Map,
+    ) -> Result<Value, Error> {
+        let function = self.callee(name)?;
+        if function.is_declared_in_flt() {
+            self.call_declared_function(TailCall {
+                function,
+                args,
+                keywords,
+            })
+        } else {
+            function.call_with_keywords(&args, keywords)
+        }
+    }
+
+    /// Looks up the function that a call to `name` calls, and checks that the running code
+    /// can call it.
+    fn callee(&self, name: &str) -> Result<Arc<NativeFunction>, Error> {
         match self.lookup(name) {
             // The code that runs must be `const`, so the function must be too (ADR 029)
             Some(Value::Function(function))
@@ -778,16 +798,31 @@ impl SimpleRuntime {
                     name.to_string(),
                 )))
             }
-            Some(Value::Function(function)) if function.is_declared_in_flt() => {
-                self.call_declared_function(&function, args, keywords)
-            }
-            Some(Value::Function(function)) => function.call_with_keywords(args, keywords),
+            Some(Value::Function(function)) => Ok(function),
             Some(_) => Err(Error::RuntimeError(RuntimeError::NotCallable(
                 name.to_string(),
             ))),
             None => Err(Error::RuntimeError(RuntimeError::UndefinedFunction(
                 name.to_string(),
             ))),
+        }
+    }
+
+    /// Calls `name` from tail position (ADR 031). A function declared in flt does not run
+    /// here: the result tells the call that runs to call it in its place. A native function
+    /// runs as usual. The lookup and the `const` check happen here, in the caller's context.
+    fn tail_call(&mut self, name: &str, args: Vec<Value>, keywords: Map) -> Result<Flow, Error> {
+        let function = self.callee(name)?;
+        if function.is_declared_in_flt() {
+            Ok(Flow::TailCall(TailCall {
+                function,
+                args,
+                keywords,
+            }))
+        } else {
+            function
+                .call_with_keywords(&args, keywords)
+                .map(Flow::Value)
         }
     }
 
@@ -919,17 +954,65 @@ impl SimpleRuntime {
         Ok(())
     }
 
-    /// Calls a function declared in flt: picks the overload, evaluates the defaults of the
-    /// keywords the call leaves out, binds the parameters in a new scope, runs the body, and
-    /// checks the result against the return type.
-    fn call_declared_function(
+    /// Calls a function declared in flt, and checks the result against the return type.
+    ///
+    /// A tail call in the body does not run inside this call (ADR 031). The body gives it back,
+    /// and this call runs it in place of the body that made it, in a loop, so that a chain of
+    /// tail calls does not grow the Rust stack. Each call in the chain still checks its result
+    /// against its return type, from the last call to the first.
+    fn call_declared_function(&mut self, call: TailCall) -> Result<Value, Error> {
+        // The return checks of the calls in the chain: the innermost one, and the ones outside
+        // it, outermost first. Most calls make no tail call, so the innermost check is kept
+        // apart, and those calls allocate nothing for their checks.
+        let mut outer_checks: Vec<ReturnCheck> = Vec::new();
+        let mut call = call;
+        let mut innermost: Option<ReturnCheck> = None;
+        loop {
+            let (overload, flow) =
+                self.run_declared_body(&call.function, &call.args, call.keywords)?;
+            let check = ReturnCheck {
+                function: call.function,
+                overload,
+            };
+            // Of two checks next to each other with the same return type, only the inner one
+            // can fail, and it names the inner function. Thus keep only that one, so that tail
+            // recursion uses constant space.
+            if let Some(previous) = innermost.replace(check) {
+                if innermost.as_ref().map(ReturnCheck::return_type) != Some(previous.return_type())
+                {
+                    outer_checks.push(previous);
+                }
+            }
+            match flow {
+                Flow::Value(value) => {
+                    return innermost
+                        .iter()
+                        .chain(outer_checks.iter().rev())
+                        .try_fold(value, |value, check| check.apply(value));
+                }
+                Flow::TailCall(next) => call = next,
+            }
+        }
+    }
+
+    /// Runs the body of one call to a function declared in flt: picks the overload, evaluates
+    /// the defaults of the keywords the call leaves out, binds the parameters in a new scope,
+    /// and runs the body. Gives the index of the overload that ran, and the value of the body
+    /// or the tail call that ends it. It does not check the return type.
+    fn run_declared_body(
         &mut self,
         function: &NativeFunction,
         args: &[Value],
         mut keywords: Map,
-    ) -> Result<Value, Error> {
+    ) -> Result<(usize, Flow), Error> {
         let name = function.name();
         let signature = function.definition.resolve(args, &keywords)?;
+        let overload = function
+            .definition
+            .overloads
+            .iter()
+            .position(|candidate| std::ptr::eq(candidate, signature))
+            .expect("resolve gives one of the overloads");
         let FunctionImplementation::Declared(body) = signature.implementation.clone() else {
             unreachable!("an overload of a function declared in flt has a body");
         };
@@ -999,25 +1082,91 @@ impl SimpleRuntime {
         // The body of a `const` function can only call other `const` functions. Any other body can
         // call any function.
         let caller_const = std::mem::replace(&mut self.require_const, function.definition.is_const);
-        let result = self.eval_statements(&body.statements);
+        let result = self.eval_tail_statements(&body.statements);
         self.require_const = caller_const;
         self.visibility = caller_visibility;
         self.calls -= 1;
         self.frames.truncate(self.call_base);
         self.call_base = caller_base;
         // A `return` gives the value of the call. It is checked like the last statement's.
-        let value = match result {
-            Err(Error::Return(value)) => *value,
+        let flow = match result {
+            Err(Error::Return(value)) => Flow::Value(*value),
             other => other?,
         };
-        if signature.return_type.accepts(&value) {
-            Ok(signature.return_type.coerce(value))
-        } else {
-            Err(Error::RuntimeError(RuntimeError::ReturnTypeMismatch {
-                name: name.to_string(),
-                expected: signature.return_type.to_string(),
-                found: value.type_of()?.to_string(),
-            }))
+        Ok((overload, flow))
+    }
+
+    /// Evaluates the statements at the end of a function body, or of a block in tail position,
+    /// as `eval_statements` does. The last statement is in tail position (ADR 031).
+    fn eval_tail_statements(&mut self, statements: &[Statement]) -> Result<Flow, Error> {
+        let Some((last, others)) = statements.split_last() else {
+            return Ok(Flow::Value(Value::None));
+        };
+        for statement in others {
+            self.eval_statement(statement)?;
+        }
+        match last {
+            Statement::Expr(expr) => self.eval_tail_expr(expr),
+            // The `return` is the last statement of the body, or of a block in tail position,
+            // so its value is the value of the call.
+            Statement::Return(Some(expr)) if self.calls > 0 => self.eval_tail_expr(expr),
+            other => self.eval_statement(other).map(Flow::Value),
+        }
+    }
+
+    /// Evaluates an expression in tail position, as `eval_expr` does, except that a call to a
+    /// function declared in flt gives a `Flow::TailCall` and does not run (ADR 031). A block
+    /// closes its scope before the call runs.
+    fn eval_tail_expr(&mut self, expr: &Expr) -> Result<Flow, Error> {
+        match expr {
+            Expr::IfExpr {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                if self.eval_condition(condition)? {
+                    self.eval_tail_expr(then_branch)
+                } else {
+                    match else_branch {
+                        Some(expr) => self.eval_tail_expr(expr),
+                        None => Ok(Flow::Value(Value::None)),
+                    }
+                }
+            }
+            Expr::Block(statements) => {
+                let depth = self.frames.len();
+                self.frames.push(Frame::default());
+                let result = self.eval_tail_statements(statements);
+                self.frames.truncate(depth);
+                result
+            }
+            Expr::Parenthesized(inner) => self.eval_tail_expr(inner),
+            Expr::FunctionCall(call) => {
+                let (args, keywords) = self.eval_call_arguments(call, None)?;
+                self.tail_call(call.name.0.as_str(), args, keywords)
+            }
+            Expr::BinaryExpr(left, BinaryOp::Pipe, right) => {
+                let value = self.eval_expr(left)?;
+                match right.as_ref() {
+                    Expr::FunctionCall(call) => {
+                        let (args, keywords) = self.eval_call_arguments(call, Some(value))?;
+                        self.tail_call(call.name.0.as_str(), args, keywords)
+                    }
+                    Expr::Ident(name) => self.tail_call(name.as_str(), vec![value], Map::new()),
+                    other => Err(Error::RuntimeError(RuntimeError::InvalidPipeTarget(
+                        other.to_string(),
+                    ))),
+                }
+            }
+            other => self.eval_expr(other).map(Flow::Value),
+        }
+    }
+
+    /// Evaluates the condition of an `if`, which must be a `Boolean`.
+    fn eval_condition(&mut self, condition: &Expr) -> Result<bool, Error> {
+        match self.eval_expr(condition)? {
+            Value::Boolean(b) => Ok(b),
+            _ => Err(Error::RuntimeError(RuntimeError::InvalidOperandType)),
         }
     }
 
@@ -1028,6 +1177,17 @@ impl SimpleRuntime {
         call: &FunctionCall,
         piped: Option<Value>,
     ) -> Result<Value, Error> {
+        let (args, keywords) = self.eval_call_arguments(call, piped)?;
+        self.call_function(call.name.0.as_str(), args, keywords)
+    }
+
+    /// Evaluates a call's positional arguments, then its keyword values, each left to right.
+    /// A piped value goes before the positional arguments.
+    fn eval_call_arguments(
+        &mut self,
+        call: &FunctionCall,
+        piped: Option<Value>,
+    ) -> Result<(Vec<Value>, Map), Error> {
         let mut args: Vec<Value> = piped.into_iter().collect();
         for arg in &call.positional_args {
             args.push(self.eval_expr(arg)?);
@@ -1037,7 +1197,7 @@ impl SimpleRuntime {
             let value = self.eval_expr(value)?;
             keywords.insert(MapKey::symbol(key.as_str()), value);
         }
-        self.call_function(call.name.0.as_str(), &args, keywords)
+        Ok((args, keywords))
     }
 
     fn eval_expr(&mut self, expr: &Expr) -> Result<Value, Error> {
@@ -1051,13 +1211,7 @@ impl SimpleRuntime {
                 then_branch,
                 else_branch,
             } => {
-                let cond_val = self.eval_expr(condition)?;
-                let cond_bool = match cond_val {
-                    Value::Boolean(b) => b,
-                    _ => return Err(Error::RuntimeError(RuntimeError::InvalidOperandType)),
-                };
-
-                if cond_bool {
+                if self.eval_condition(condition)? {
                     self.eval_expr(then_branch)
                 } else {
                     match else_branch {
@@ -1085,7 +1239,7 @@ impl SimpleRuntime {
                 let value = self.eval_expr(left)?;
                 match right.as_ref() {
                     Expr::FunctionCall(call) => self.eval_function_call(call, Some(value)),
-                    Expr::Ident(name) => self.call_function(name.as_str(), &[value], Map::new()),
+                    Expr::Ident(name) => self.call_function(name.as_str(), vec![value], Map::new()),
                     other => Err(Error::RuntimeError(RuntimeError::InvalidPipeTarget(
                         other.to_string(),
                     ))),
@@ -1306,6 +1460,48 @@ fn constant_rebound(name: &str) -> Error {
     Error::RuntimeError(RuntimeError::ConstantRebound {
         name: name.to_string(),
     })
+}
+
+/// What the end of a function body gives: a value, or a tail call that runs in place of the
+/// call of the body (ADR 031).
+enum Flow {
+    Value(Value),
+    TailCall(TailCall),
+}
+
+/// A call to a function declared in flt, with its arguments already evaluated.
+struct TailCall {
+    function: Arc<NativeFunction>,
+    args: Vec<Value>,
+    keywords: Map,
+}
+
+/// The check of a call's result against the return type of the overload that ran.
+struct ReturnCheck {
+    function: Arc<NativeFunction>,
+    /// The index of the overload in the function's definition
+    overload: usize,
+}
+
+impl ReturnCheck {
+    fn return_type(&self) -> &Type {
+        &self.function.definition.overloads[self.overload].return_type
+    }
+
+    /// Checks `value` against the return type, and converts it to that type, as for an
+    /// `Integer` result of a `-> Number` function.
+    fn apply(&self, value: Value) -> Result<Value, Error> {
+        let return_type = self.return_type();
+        if return_type.accepts(&value) {
+            Ok(return_type.coerce(value))
+        } else {
+            Err(Error::RuntimeError(RuntimeError::ReturnTypeMismatch {
+                name: self.function.name().to_string(),
+                expected: return_type.to_string(),
+                found: value.type_of()?.to_string(),
+            }))
+        }
+    }
 }
 
 /// The scope of a call to a function declared in flt: its parameters, and the variables its
@@ -4932,5 +5128,91 @@ mod tests {
             run(source),
             "[fn(2.5) -> None, fn(\"x\") -> None, fn(true) -> None, fn(None) -> None, fn(:k) -> None]"
         );
+    }
+
+    // Tail calls, ADR 031
+
+    #[test]
+    fn test_tail_calls_run_in_constant_stack() {
+        // Without tail calls, 100_000 calls need far more than this stack
+        let handle = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                run("def count(n: Integer, acc: Integer = 0) -> Integer\n  if n == 0 { acc } else { count(n - 1, acc: acc + 1) }\nend\ncount(100_000)")
+            })
+            .unwrap();
+        assert_eq!(handle.join().unwrap(), "100000");
+    }
+
+    #[test]
+    fn test_tail_calls_close_their_scopes() {
+        let mut runtime = SimpleRuntime::default();
+        runtime
+            .eval("def down(n: Integer) -> Integer\n  if n == 0 { 0 } else { let m = n - 1; { down(m) } }\nend\ndown(1000)")
+            .unwrap();
+        assert!(runtime.frames.is_empty());
+        assert_eq!(runtime.call_base, 0);
+        assert_eq!(runtime.calls, 0);
+    }
+
+    #[test]
+    fn test_an_error_in_a_chain_of_tail_calls_leaves_the_runtime_usable() {
+        let mut runtime = SimpleRuntime::default();
+        let error = runtime
+            .eval("def down(n: Integer) -> Integer\n  if n == 0 { 1 / 0 } else { down(n - 1) }\nend\ndown(1000)")
+            .expect_err("1 / 0 should fail");
+        assert!(
+            format!("{error:?}").starts_with("RuntimeError("),
+            "{error:?}"
+        );
+        assert!(runtime.frames.is_empty());
+        assert_eq!(runtime.call_base, 0);
+        assert_eq!(runtime.calls, 0);
+        assert!(!runtime.require_const);
+        assert!(runtime.visibility == Visibility::Open);
+        assert_eq!(runtime.eval("1 + 1").unwrap().to_string(), "2");
+    }
+
+    #[test]
+    fn test_tail_call_checks_run_from_the_last_call_to_the_first() {
+        // a(2) calls b(1), which calls a(0). a's check changes 0 to 0.0, so b's check fails.
+        let source = "def a(n: Integer) -> Number\n  if n == 0 { 0 } else { b(n - 1) }\nend\ndef b(n: Integer) -> Integer\n  a(n - 1)\nend\na(2)";
+        let (variant, message) = run_error(source);
+        assert!(
+            variant.starts_with("RuntimeError(ReturnTypeMismatch"),
+            "{variant}"
+        );
+        assert_eq!(message, "Function b returned Number, expected Integer");
+    }
+
+    #[test]
+    fn test_tail_call_checks_of_the_same_type_name_the_inner_function() {
+        let source = "def inner() -> String\n  1\nend\ndef middle() -> String\n  inner()\nend\ndef outer() -> String\n  middle()\nend\nouter()";
+        let (_, message) = run_error(source);
+        assert_eq!(message, "Function inner returned Integer, expected String");
+    }
+
+    #[test]
+    fn test_tail_calls_raise_the_errors_of_a_call() {
+        let (variant, _) = run_error("def f() -> Integer\n  g()\nend\nf()");
+        assert!(
+            variant.starts_with("RuntimeError(UndefinedFunction"),
+            "{variant}"
+        );
+        let (variant, _) = run_error("def f(x: Integer) -> Integer\n  x(1)\nend\nf(1)");
+        assert!(variant.starts_with("RuntimeError(NotCallable"), "{variant}");
+        let (variant, _) = run_error(
+            "def f(n: Integer) -> Integer\n  g(\"a\")\nend\ndef g(n: Integer) -> Integer\n  n\nend\nf(1)",
+        );
+        assert!(
+            variant.starts_with("RuntimeError(ArgumentTypeMismatch"),
+            "{variant}"
+        );
+    }
+
+    #[test]
+    fn test_a_tail_call_to_an_overload_runs_that_overload() {
+        let source = "def f(0) -> Symbol\n  :zero\nend\ndef f(s: String) -> Symbol\n  :string\nend\ndef f(n: Integer) -> Symbol\n  if n > 5 { f(\"x\") } else { f(n - 1) }\nend\n[f(3), f(7)]";
+        assert_eq!(run(source), "[:zero, :string]");
     }
 }

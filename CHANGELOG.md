@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **Tail calls in constant space**: In `SimpleRuntime`, a call in tail position to a function declared in flt does not keep the caller. Thus tail recursion, such as `fib(n - 1, a: b, b: a + b)` as the last expression of `fib`, and functions that call each other in tail position, run in constant space. Before, approximately 1000 nested calls overflowed the Rust stack and stopped the process. Values, errors and warnings do not change. Calls that are not in tail position still use the stack ([ADR 031](https://github.com/aisrael/flt/blob/main/docs/adrs/031-tail-calls-in-the-reference-runtime.md)).
+
 ## v0.4.0
 
 ### Breaking Changes
